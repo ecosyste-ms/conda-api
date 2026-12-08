@@ -56,5 +56,8 @@ COPY . $APP_ROOT
 ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
 ENV RUBY_YJIT_ENABLE=1
 
+RUN adduser -D app
+USER app
+
 # Startup
 CMD ["bundle", "exec", "puma", "config.ru"]
