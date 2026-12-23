@@ -15,18 +15,13 @@ class Channel
     @domain = domain
     @timestamp = Time.now
     @lock = Concurrent::ReadWriteLock.new
-    @deduped_cache = nil
     @redis = redis_client
     reload
   end
 
   def reload
     new_packages = retrieve_packages
-    deduped = remove_duplicate_versions(new_packages)
-    @lock.with_write_lock do
-      @packages = new_packages
-      @deduped_cache = deduped
-    end
+    @lock.with_write_lock { @packages = new_packages }
     @timestamp = Time.now
   end
 
@@ -42,8 +37,31 @@ class Channel
     end
   end
 
-  def only_one_version_packages
-    @lock.with_read_lock { @deduped_cache }
+  alias only_one_version_packages packages
+
+  def add_records(packages, channeldata, records)
+    records.each do |artifact, record|
+      name = record["name"]
+      number = record["version"]
+      next unless name && number
+
+      package = packages[name] ||= base_package(channeldata[name] || {}, name)
+      versions = package[:versions]
+      current = versions[number]
+      next if current && !prefer_build?(artifact, record, current)
+
+      versions[number] = release_version(artifact, record)
+    end
+  end
+
+  # Preserve the first legacy build because its dependencies may differ by platform.
+  def prefer_build?(artifact, record, current)
+    return false if current[:artifact].end_with?(".tar.bz2")
+    return true if artifact.end_with?(".tar.bz2")
+
+    candidate = [record["build_number"].to_i, record["timestamp"].to_i / 1000, record["subdir"].to_s, artifact]
+    selected = [current[:build_number].to_i, current[:published_at].to_i, current[:arch].to_s, current[:artifact]]
+    (candidate <=> selected).positive?
   end
 
   private
@@ -54,7 +72,6 @@ class Channel
     channeldata = JSON.parse(channel_resp)["packages"]
 
     hydra = Typhoeus::Hydra.new(max_concurrency: 20)
-    requests = {}
 
     ARCHES.each do |arch|
       url = "https://#{@domain}/#{@channel_name}/#{arch}/repodata.json"
@@ -64,27 +81,19 @@ class Channel
 
         begin
           cached_body = cache_response(url, response)
-          blob = JSON.parse(cached_body)['packages']
-          blob.each_key do |key|
-            version = blob[key]
-            package_name = version["name"]
-
-            unless packages.key?(package_name)
-              package_data = channeldata[package_name]
-              packages[package_name] = base_package(package_data, package_name)
-            end
-
-            packages[package_name][:versions] << release_version(key, version)
+          index = JSON.parse(cached_body)
+          %w[packages packages.conda].each do |section|
+            add_records(packages, channeldata, index[section]) if index[section]
           end
-        rescue => e
-          # Skip failed architectures
+        rescue StandardError => e
+          warn "Skipping #{url}: #{e.class}: #{e.message}"
         end
       end
       hydra.queue(request)
-      requests[arch] = request
     end
 
     hydra.run
+    packages.each_value { |package| package[:versions] = package[:versions].values }
     packages
   end
 
@@ -140,6 +149,9 @@ class Channel
 
     store_in_cache(cache_key, etag_key, last_modified_key, response)
     response.body
+  rescue Redis::BaseError => e
+    warn "Could not cache #{url}: #{e.class}"
+    response.body
   end
 
   def store_in_cache(cache_key, etag_key, last_modified_key, response)
@@ -158,7 +170,8 @@ class Channel
 
   def base_package(package_data, package_name)
     {
-      versions: [],
+      versions: {},
+      source_urls: Array(package_data["source_url"]),
       repository_url: package_data["dev_url"],
       homepage: package_data["home"],
       licenses: package_data["license"],
@@ -170,20 +183,16 @@ class Channel
   def release_version(artifact, package_version)
     {
       artifact: artifact,
+      sha256: package_version["sha256"],
+      build: package_version["build"],
+      build_number: package_version["build_number"],
       download_url: "https://#{@domain}/#{@channel_name}/#{package_version['subdir']}/#{artifact}",
       number: package_version["version"],
       original_license: package_version["license"],
       published_at: package_version["timestamp"].nil? ? nil : Time.at(package_version["timestamp"] / 1000),
-      dependencies: package_version["depends"],
+      dependencies: package_version.fetch("depends", []),
       arch: package_version["subdir"],
       channel: @channel_name,
     }
-  end
-
-  def remove_duplicate_versions(packages)
-    packages.each_value do |value|
-      value[:versions] = value[:versions].uniq { |vers| vers[:number] }
-    end
-    packages
   end
 end
